@@ -53,7 +53,8 @@ never file names or contents, and it makes no network connections.
 ## Use
 
 Click the islo item in the menu bar to pick a theme, pause, quit, or have islo
-start when you log in.
+start when you log in. With more than one display connected, **Show On** picks
+which displays get the scene; each one forms around the icons that sit on it.
 
 Command-line options, mostly useful when working on themes:
 
@@ -65,13 +66,14 @@ Command-line options, mostly useful when working on themes:
 
 ## Known limitations
 
-- The scene is drawn on the main display only.
 - Finder reports an icon's new position when you drop it, not while you drag.
 
 ## How it works
 
 - `IconWatcher` asks Finder for icon positions over Apple Events and re-reads
   them when the Desktop folder changes or the mouse is released.
+- `DisplayScene` holds one window per display and keeps the icons that fall
+  on it, converted from Finder's coordinates to the display's own.
 - `IslandModel` turns the positions into a distance field.
 - `Renderer` draws each theme with Metal: a ground pass that is cached, a scene
   pass that animates over it, and sprites for the things that move. All shaders

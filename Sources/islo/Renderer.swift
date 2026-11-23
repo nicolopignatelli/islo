@@ -9,7 +9,6 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let actors = ActorSystem()
     private let queue: MTLCommandQueue
     private let dataPipeline: MTLRenderPipelineState
-    // One ground and one scene pipeline per landscape, indexed by its number.
     private let groundPipelines: [MTLRenderPipelineState]
     private let scenePipelines: [MTLRenderPipelineState]
     private let spritePipeline: MTLRenderPipelineState
@@ -50,63 +49,30 @@ final class Renderer: NSObject, MTKViewDelegate {
     private static let headerFloats = 8 + 8 * 4 + 8 * 4 + 2 * 4
     private static let bufferSize = (headerFloats + IslandModel.maxBlobs * 4) * MemoryLayout<Float>.stride
 
-    init?(device: MTLDevice, model: IslandModel, theme: Theme) {
-        self.device = device
+    convenience init?(device: MTLDevice, model: IslandModel, theme: Theme) {
+        guard let resources = RenderResources(device: device) else { return nil }
+        self.init(resources: resources, model: model, theme: theme)
+    }
+
+    init?(resources: RenderResources, model: IslandModel, theme: Theme) {
+        self.device = resources.device
         self.model = model
         self.theme = theme
-
-        let samplerDescriptor = MTLSamplerDescriptor()
-        samplerDescriptor.minFilter = .linear
-        samplerDescriptor.magFilter = .linear
-        samplerDescriptor.mipFilter = .linear
-        samplerDescriptor.sAddressMode = .clampToEdge
-        samplerDescriptor.tAddressMode = .clampToEdge
-
         guard let queue = device.makeCommandQueue(),
               let uniforms = device.makeBuffer(length: Self.bufferSize, options: .storageModeShared),
-              let sprites = device.makeBuffer(length: Self.maxSprites * MemoryLayout<SpriteInstance>.stride, options: .storageModeShared),
-              let sampler = device.makeSamplerState(descriptor: samplerDescriptor),
-              let sheet = Atlas.draw(),
-              let atlas = try? MTKTextureLoader(device: device).newTexture(cgImage: sheet, options: [.generateMipmaps: true, .SRGB: false]),
-              let letters = Glyphs.draw(),
-              let glyphs = try? MTKTextureLoader(device: device).newTexture(cgImage: letters, options: [.SRGB: false]),
-              let tileSheet = PixelArt.sheet(),
-              let tiles = try? MTKTextureLoader(device: device).newTexture(cgImage: tileSheet, options: [.SRGB: false])
+              let sprites = device.makeBuffer(length: Self.maxSprites * MemoryLayout<SpriteInstance>.stride, options: .storageModeShared)
         else { return nil }
         self.queue = queue
         self.uniforms = uniforms
         self.sprites = sprites
-        self.sampler = sampler
-        self.atlas = atlas
-        self.glyphs = glyphs
-        self.tiles = tiles
-
-        do {
-            let library = try device.makeLibrary(source: shaderSource, options: nil)
-            func pipeline(_ vertex: String, _ fragment: String, _ format: MTLPixelFormat, blend: Bool = false) throws -> MTLRenderPipelineState {
-                let descriptor = MTLRenderPipelineDescriptor()
-                descriptor.vertexFunction = library.makeFunction(name: vertex)
-                descriptor.fragmentFunction = library.makeFunction(name: fragment)
-                let attachment = descriptor.colorAttachments[0]!
-                attachment.pixelFormat = format
-                if blend {
-                    // The atlas is premultiplied.
-                    attachment.isBlendingEnabled = true
-                    attachment.sourceRGBBlendFactor = .one
-                    attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                    attachment.sourceAlphaBlendFactor = .one
-                    attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-                }
-                return try device.makeRenderPipelineState(descriptor: descriptor)
-            }
-            dataPipeline = try pipeline("fullScreenVertex", "dataFragment", .rgba16Float)
-            groundPipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.groundFunction, .bgra8Unorm) }
-            scenePipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.sceneFunction, .bgra8Unorm) }
-            spritePipeline = try pipeline("spriteVertex", "spriteFragment", .bgra8Unorm, blend: true)
-        } catch {
-            FileHandle.standardError.write("islo: shader error: \(error)\n".data(using: .utf8)!)
-            return nil
-        }
+        self.sampler = resources.sampler
+        self.atlas = resources.atlas
+        self.glyphs = resources.glyphs
+        self.tiles = resources.tiles
+        self.dataPipeline = resources.dataPipeline
+        self.groundPipelines = resources.groundPipelines
+        self.scenePipelines = resources.scenePipelines
+        self.spritePipeline = resources.spritePipeline
         super.init()
         actors.landscape = theme.spec.landscape
     }
@@ -340,5 +306,71 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: instances.count)
         }
         encoder.endEncoding()
+    }
+}
+
+/// What every renderer can share: the compiled shaders and the sprite
+/// sheets. Built once, however many displays are drawn.
+final class RenderResources {
+    let device: MTLDevice
+    let dataPipeline: MTLRenderPipelineState
+    // One ground and one scene pipeline per landscape, indexed by its number.
+    let groundPipelines: [MTLRenderPipelineState]
+    let scenePipelines: [MTLRenderPipelineState]
+    let spritePipeline: MTLRenderPipelineState
+    let sampler: MTLSamplerState
+    let atlas: MTLTexture
+    let glyphs: MTLTexture
+    let tiles: MTLTexture
+
+    init?(device: MTLDevice) {
+        self.device = device
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.mipFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+
+        guard let sampler = device.makeSamplerState(descriptor: samplerDescriptor),
+              let sheet = Atlas.draw(),
+              let atlas = try? MTKTextureLoader(device: device).newTexture(cgImage: sheet, options: [.generateMipmaps: true, .SRGB: false]),
+              let letters = Glyphs.draw(),
+              let glyphs = try? MTKTextureLoader(device: device).newTexture(cgImage: letters, options: [.SRGB: false]),
+              let tileSheet = PixelArt.sheet(),
+              let tiles = try? MTKTextureLoader(device: device).newTexture(cgImage: tileSheet, options: [.SRGB: false])
+        else { return nil }
+        self.sampler = sampler
+        self.atlas = atlas
+        self.glyphs = glyphs
+        self.tiles = tiles
+
+        do {
+            let library = try device.makeLibrary(source: shaderSource, options: nil)
+            func pipeline(_ vertex: String, _ fragment: String, _ format: MTLPixelFormat, blend: Bool = false) throws -> MTLRenderPipelineState {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = library.makeFunction(name: vertex)
+                descriptor.fragmentFunction = library.makeFunction(name: fragment)
+                let attachment = descriptor.colorAttachments[0]!
+                attachment.pixelFormat = format
+                if blend {
+                    // The atlas is premultiplied.
+                    attachment.isBlendingEnabled = true
+                    attachment.sourceRGBBlendFactor = .one
+                    attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    attachment.sourceAlphaBlendFactor = .one
+                    attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            }
+            dataPipeline = try pipeline("fullScreenVertex", "dataFragment", .rgba16Float)
+            groundPipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.groundFunction, .bgra8Unorm) }
+            scenePipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.sceneFunction, .bgra8Unorm) }
+            spritePipeline = try pipeline("spriteVertex", "spriteFragment", .bgra8Unorm, blend: true)
+        } catch {
+            FileHandle.standardError.write("islo: shader error: \(error)\n".data(using: .utf8)!)
+            return nil
+        }
     }
 }
