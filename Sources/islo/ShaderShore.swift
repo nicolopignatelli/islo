@@ -38,10 +38,46 @@ static float lace(float2 p, float t) {
     return max(1.0 - smoothstep(0.0, 0.22, a), 0.7 * (1.0 - smoothstep(0.0, 0.20, b)));
 }
 
+// What stays where it is: x, where along the coast the waterline is in its
+// climb; y, the wobble of the tide mark.
+kernel void shoreStill(texture2d<float, access::write> cache [[texture(0)]],
+                       constant WorldCache &w [[buffer(0)]],
+                       constant CacheFill &fill [[buffer(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    float2 p = texelMiddle(i, w);
+    cache.write(float4(fbm(p / 260.0 + 5.0), fbm(p / 22.0), 0.0, 0.0), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+// The ripple along the waterline.
+kernel void shoreEdge(texture2d<float, access::write> cache [[texture(0)]],
+                      constant WorldCache &w [[buffer(0)]],
+                      constant CacheFill &fill [[buffer(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(fbm(texelMiddle(i, w) / 16.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+// The slow patches of light on open water.
+kernel void shoreShimmer(texture2d<float, access::write> cache [[texture(0)]],
+                         constant WorldCache &w [[buffer(0)]],
+                         constant CacheFill &fill [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(fbm(texelMiddle(i, w) / 210.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
 fragment float4 shoreScene(VertexOut in [[stage_in]],
                            constant Uniforms &u [[buffer(0)]],
+                           constant WorldCache *caches [[buffer(1)]],
                            texture2d<float> ground [[texture(0)]],
                            texture2d<float> data [[texture(1)]],
+                           texture2d<float, access::read> still [[texture(3)]],
+                           texture2d<float, access::read> ripple [[texture(4)]],
+                           texture2d<float, access::read> shimmer [[texture(5)]],
                            sampler smp [[sampler(0)]]) {
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
@@ -52,13 +88,14 @@ fragment float4 shoreScene(VertexOut in [[stage_in]],
     float slope = max(length(gradientOf(data, smp, uv, u.size, 0)), 0.0008);
     float3 foam = u.color[5].rgb;
     float foamAmount = u.color[5].a;
+    float4 fixed = stillAt(still, p, caches[0]);
 
     // The waterline climbs the beach and falls back, at a different moment
     // along each stretch of coast.
-    float phase = fbm(p / 260.0 + 5.0) * 9.4;
+    float phase = fixed.x * 9.4;
     float run = 0.5 + 0.5 * sin(t * 0.42 + phase);
     run = run * run * (3.0 - 2.0 * run);
-    float edge = 0.004 + 0.070 * run + 0.010 * (fbm(p / 16.0 + float2(0.0, t * 0.04)) - 0.5);
+    float edge = 0.004 + 0.070 * run + 0.010 * (cached(ripple, inWorld(p, t, caches[1]), caches[1]).x - 0.5);
     float a = edge - l;                       // > 0 under water
     float under = smoothstep(-0.5, 0.5, a / slope);
 
@@ -66,7 +103,7 @@ fragment float4 shoreScene(VertexOut in [[stage_in]],
     float3 c = ground.sample(smp, uv).rgb;
     float wet = max(1.0 - smoothstep(0.045, 0.135, l), under);
     c *= mix(float3(1.0), u.color[1].rgb, wet);
-    float tideMark = contour(l, 0.100 + 0.012 * (fbm(p / 22.0) - 0.5), slope, 1.3);
+    float tideMark = contour(l, 0.100 + 0.012 * (fixed.y - 0.5), slope, 1.3);
     c = mix(c, foam, 0.55 * tideMark * foamAmount);
 
     // Water: the sand shows through pale at the edge and is lost to blue.
@@ -75,7 +112,7 @@ fragment float4 shoreScene(VertexOut in [[stage_in]],
     float3 through = exp(-u.color[4].rgb * thickness);
     float3 scatter = mix(u.color[2].rgb, u.color[3].rgb, smoothstep(0.25, 2.6, thickness));
     float3 w = c * through + scatter * (1.0 - through);
-    w *= 1.0 + 0.16 * (fbm(p / 210.0 + float2(t * 0.012, t * 0.007)) - 0.5) * smoothstep(0.3, 1.5, thickness);
+    w *= 1.0 + 0.16 * (cached(shimmer, inWorld(p, t, caches[2]), caches[2]).x - 0.5) * smoothstep(0.3, 1.5, thickness);
 
     // Two wave lines travel in from open water and brighten as they arrive.
     float lines = 0.0;
@@ -92,7 +129,12 @@ fragment float4 shoreScene(VertexOut in [[stage_in]],
 
     // Foam: a crisp line at the front of the wash and a thinning lace behind.
     float front = 1.0 - smoothstep(0.7, 1.5, abs(a) / slope);
-    float trail = exp(-max(a, 0.0) / 0.035) * smoothstep(0.0, 0.004, a) * smoothstep(0.40, 0.80, lace(p, t)) * 0.5;
+    // The lace is worked out only where it shows: under water, and not so far
+    // out that the trail has faded to nothing (a millionth of the foam).
+    float trail = 0.0;
+    if (a > 0.0 && a < 0.5) {
+        trail = exp(-max(a, 0.0) / 0.035) * smoothstep(0.0, 0.004, a) * smoothstep(0.40, 0.80, lace(p, t)) * 0.5;
+    }
     c = mix(c, foam, clamp(front + trail, 0.0, 1.0) * foamAmount);
 
     // Spray: white specks, thick beside the foam, thinning out both ways.

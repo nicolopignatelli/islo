@@ -23,13 +23,57 @@ enum Landscape: Int32, CaseIterable {
 
     var sceneFunction: String { ["shoreScene", "cloudsScene", "lakeScene", "oasisScene", "reefScene", "gridScene", "forestScene", "cityScene", "pixelScene"][Int(rawValue)] }
 
-    /// What of it slides across the screen with the wind, if anything.
-    var worldField: WorldField? {
+    /// The fields it keeps between frames, in the order its scene reads them
+    /// (textures 3 to 8).
+    var worldFields: [WorldField] {
         switch self {
+        case .shore:
+            return [
+                // Where along the coast the waterline is in its climb, and the
+                // wobble of the tide mark: they stay where they are.
+                WorldField(kernel: "shoreStill", channels: 2),
+                // The ripple along the waterline, drifting down the screen.
+                WorldField(kernel: "shoreEdge", drift: [0, -0.64]),
+                // The slow patches of light on open water.
+                WorldField(kernel: "shoreShimmer", drift: [-2.52, -1.47], perPixel: 0.125),
+            ]
+        case .oasis:
+            // The veil's coordinates are m·p, the first moved on by 0.10 a
+            // second (ShaderOasis.swift); in points, that is a drift of m⁻¹·(0.10, 0).
+            let m = simd_float2x2(rows: [SIMD2(0.94 / 140, -0.35 / 140), SIMD2(0.35 / 16, 0.94 / 16)])
+            return [WorldField(kernel: "oasisVeil", drift: m.inverse * SIMD2(0.10, 0), perPixel: 0.5)]
+        case .grid:
+            return [WorldField(kernel: "gridBreath")]
+        case .forest:
+            return [
+                WorldField(kernel: "forestMistBanks", drift: -SIMD2(0.012, -0.008) * 260, perPixel: 0.125),
+                WorldField(kernel: "forestMistSwirls", drift: -SIMD2(-0.03, 0.02) * 60, perPixel: 0.5),
+            ]
+        case .reef:
+            // Each noise drifts as its coordinates are moved by the time in
+            // ShaderReef.swift; the drift is that motion turned back into points.
+            let far = SIMD2<Float>(0.8 * -0.05 + 0.6 * 0.035, -0.6 * -0.05 + 0.8 * 0.035) * (26 / 1.37)
+            return [
+                WorldField(kernel: "reefRippleNear", drift: -SIMD2(0.06, -0.04) * 26, perPixel: 0.5),
+                WorldField(kernel: "reefRippleFar", drift: -far, perPixel: 0.5),
+                WorldField(kernel: "reefSwayAcross", drift: -SIMD2(0.12, 0.05) * 60, perPixel: 0.5),
+                WorldField(kernel: "reefSwayDown", drift: -SIMD2(-0.10, 0.08) * 60, perPixel: 0.5),
+                WorldField(kernel: "reefLight", drift: -SIMD2(0.015, 0.010) * 200, perPixel: 0.125),
+            ]
         // The clouds' shadows are looked up as far as they fall (77 points,
         // 2.2 times that with the sun low), and their shading 11.8 points
         // toward the light.
-        case .clouds: return WorldField(kernel: "cloudsField", drift: [7, 2.5], reach: 172, density: 2)
+        case .clouds: return [WorldField(kernel: "cloudsField", drift: [7, 2.5], reach: 172, channels: 2)]
+        default: return []
+        }
+    }
+
+    /// Its own grid, worked out a cell at a time, if it is drawn on one.
+    var cellPass: CellPass? {
+        switch self {
+        // The cells are those of the shaders: CELL in ShaderCity.swift, PIXEL in ShaderPixel.swift.
+        case .city: return CellPass(function: "cityCells", cell: [8, 16], targets: 3)
+        case .pixel: return CellPass(function: "pixelCells", cell: [3, 3], targets: 1)
         default: return nil
         }
     }

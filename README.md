@@ -82,12 +82,20 @@ Command-line options, mostly useful when working on themes:
   are in the `Shader*.swift` files and compiled at launch, so the app is a
   single binary with no resource files.
 - A scene pass runs for every pixel 24 times a second, so it does only what
-  must be done per pixel and per frame. What slides across the screen with the
-  wind is computed once into a `WorldCache`, fixed to the world and wrapping
-  around, which fills only the strip newly come into view each frame; the scene
-  reads it back between texels. A change to a shader is checked against the
-  build before it with `--frames` and `tools/compare_frames.py`, and its cost
-  with `--benchmark`.
+  must be done per pixel and per frame:
+  - Noise that slides across the screen, or stays where it is, is computed once
+    into a `WorldCache`: a texture fixed to the world, wrapping around, that
+    fills only the strip newly come into view each frame. A landscape keeps one
+    per field (`Landscape.worldFields`), each at the resolution its detail
+    needs; a still one at one texel per pixel is read back exactly.
+  - Effects that only show on part of the picture (the lake, the stream, the
+    foam behind the waterline) are worked out only there.
+  - A landscape drawn on a grid of its own, the city's type or the pixel
+    world, works out each cell once in a `CellPass`, and the scene reads the
+    cell under each pixel.
+
+  A change to a shader is checked against the build before it with `--frames`
+  and `tools/compare_frames.py`, and its cost with `--benchmark`.
 - `Daylight` works out the sun and moon from the system clock.
 
 ### Pixel Quest art

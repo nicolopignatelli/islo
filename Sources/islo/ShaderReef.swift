@@ -7,13 +7,62 @@
 /// 7 shadow under the lip of the reef
 let shaderReef = """
 
-// Light focused by the surface onto the bottom: soft bright curves.
-static float ripples(float2 p, float t) {
-    float2 q = p / 26.0;
+// Light focused by the surface onto the bottom is two sheets of soft bright
+// curves, each the line where a drifting noise crosses zero. The caches keep
+// the noise; the curves are drawn from it per pixel.
+static float ripple(float noise) {
+    return pow(1.0 - min(abs(noise) * 2.6, 1.0), 4.0);
+}
+
+// The nearer sheet of ripples.
+kernel void reefRippleNear(texture2d<float, access::write> cache [[texture(0)]],
+                           constant WorldCache &w [[buffer(0)]],
+                           constant CacheFill &fill [[buffer(1)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(gnoise(texelMiddle(i, w) / 26.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+// The farther sheet, turned and finer.
+kernel void reefRippleFar(texture2d<float, access::write> cache [[texture(0)]],
+                          constant WorldCache &w [[buffer(0)]],
+                          constant CacheFill &fill [[buffer(1)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    float2 q = texelMiddle(i, w) / 26.0;
     float2 r = float2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 1.37 + 9.0;
-    float a = 1.0 - min(abs(gnoise(q + float2(t * 0.06, -t * 0.04))) * 2.6, 1.0);
-    float b = 1.0 - min(abs(gnoise(r + float2(-t * 0.05, t * 0.035))) * 2.6, 1.0);
-    return 0.5 * (pow(a, 4.0) + pow(b, 4.0));
+    cache.write(float4(gnoise(r)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+// How the water bends the view, across and down.
+kernel void reefSwayAcross(texture2d<float, access::write> cache [[texture(0)]],
+                           constant WorldCache &w [[buffer(0)]],
+                           constant CacheFill &fill [[buffer(1)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(gnoise(texelMiddle(i, w) / 60.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+kernel void reefSwayDown(texture2d<float, access::write> cache [[texture(0)]],
+                         constant WorldCache &w [[buffer(0)]],
+                         constant CacheFill &fill [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(gnoise(texelMiddle(i, w) / 60.0 + float2(30.0, 0.0))), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+// The slow patches of light.
+kernel void reefLight(texture2d<float, access::write> cache [[texture(0)]],
+                      constant WorldCache &w [[buffer(0)]],
+                      constant CacheFill &fill [[buffer(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(fbm(texelMiddle(i, w) / 200.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
 }
 
 static float capsule(float2 p, float2 a, float2 b) {
@@ -208,20 +257,29 @@ fragment float4 reefGround(VertexOut in [[stage_in]],
 
 fragment float4 reefScene(VertexOut in [[stage_in]],
                           constant Uniforms &u [[buffer(0)]],
+                          constant WorldCache *caches [[buffer(1)]],
                           texture2d<float> ground [[texture(0)]],
                           texture2d<float> data [[texture(1)]],
+                          texture2d<float, access::read> near [[texture(3)]],
+                          texture2d<float, access::read> far [[texture(4)]],
+                          texture2d<float, access::read> across [[texture(5)]],
+                          texture2d<float, access::read> down [[texture(6)]],
+                          texture2d<float, access::read> light [[texture(7)]],
                           sampler smp [[sampler(0)]]) {
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
     float t = u.time;
 
     // Seen through moving water, everything sways a little.
-    float2 sway = 1.6 * float2(gnoise(p / 60.0 + float2(t * 0.12, t * 0.05)), gnoise(p / 60.0 + float2(30.0 - t * 0.10, t * 0.08)));
+    float2 sway = 1.6 * float2(cached(across, inWorld(p, t, caches[2]), caches[2]).x,
+                               cached(down, inWorld(p, t, caches[3]), caches[3]).x);
     float3 c = ground.sample(smp, uv + sway / u.size).rgb;
 
     // Light ripples down from the surface, and drifts in slow patches.
-    c += u.color[5].rgb * ripples(p, t) * 0.055;
-    c *= 1.0 + 0.10 * (fbm(p / 200.0 + float2(t * 0.015, t * 0.010)) - 0.5);
+    float ripples = 0.5 * (ripple(cached(near, inWorld(p, t, caches[0]), caches[0]).x)
+                           + ripple(cached(far, inWorld(p, t, caches[1]), caches[1]).x));
+    c += u.color[5].rgb * ripples * 0.055;
+    c *= 1.0 + 0.10 * (cached(light, inWorld(p, t, caches[4]), caches[4]).x - 0.5);
     c += u.color[5].rgb * splash(p, t, u) * 0.30;
     return float4(dither(grade(c, u), in.position.xy), 1.0);
 }

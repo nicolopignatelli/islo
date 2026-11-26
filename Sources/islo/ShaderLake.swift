@@ -124,12 +124,14 @@ fragment float4 lakeScene(VertexOut in [[stage_in]],
     float onIce = smoothstep(0.0, 0.03, l);
     float3 c = ground.sample(smp, uv).rgb;
 
-    // Wind chases a thin veil of snow across the ice.
-    float veil = smoothstep(0.62, 0.86, fbm(float2((p.x * 0.9 + p.y * 0.4) / 120.0 - t * 0.10, (p.y * 0.9 - p.x * 0.4) / 22.0)));
-    c = mix(c, u.color[2].rgb, veil * 0.12 * onIce);
+    if (onIce > 0.0) {
+        // Wind chases a thin veil of snow across the ice.
+        float veil = smoothstep(0.62, 0.86, fbm(float2((p.x * 0.9 + p.y * 0.4) / 120.0 - t * 0.10, (p.y * 0.9 - p.x * 0.4) / 22.0)));
+        c = mix(c, u.color[2].rgb, veil * 0.12 * onIce);
 
-    // A crack rings outward where the ice was just laid bare.
-    c = mix(c, u.color[4].rgb, splash(p, t, u) * 0.55 * onIce);
+        // A crack rings outward where the ice was just laid bare.
+        c = mix(c, u.color[4].rgb, splash(p, t, u) * 0.55 * onIce);
+    }
 
     // Snow falling: two layers of flakes, the nearer ones larger and faster.
     for (int layer = 0; layer < 2; layer++) {

@@ -174,10 +174,32 @@ fragment float4 forestGround(VertexOut in [[stage_in]],
     return float4(c, glow);
 }
 
+// The mist: its broad banks, and the swirls that drift through them another way.
+kernel void forestMistBanks(texture2d<float, access::write> cache [[texture(0)]],
+                            constant WorldCache &w [[buffer(0)]],
+                            constant CacheFill &fill [[buffer(1)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(fbm(texelMiddle(i, w) / 260.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
+kernel void forestMistSwirls(texture2d<float, access::write> cache [[texture(0)]],
+                             constant WorldCache &w [[buffer(0)]],
+                             constant CacheFill &fill [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(gnoise(texelMiddle(i, w) / 60.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
 fragment float4 forestScene(VertexOut in [[stage_in]],
                             constant Uniforms &u [[buffer(0)]],
+                            constant WorldCache *caches [[buffer(1)]],
                             texture2d<float> ground [[texture(0)]],
                             texture2d<float> data [[texture(1)]],
+                            texture2d<float, access::read> banks [[texture(3)]],
+                            texture2d<float, access::read> swirls [[texture(4)]],
                             sampler smp [[sampler(0)]]) {
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
@@ -189,10 +211,11 @@ fragment float4 forestScene(VertexOut in [[stage_in]],
     float among = 1.0 - smoothstep(-0.10, 0.0, l);      // 1 in the wood, 0 in the glade
 
     // The stream runs.
-    c += magic * 0.07 * g.a * gnoise(p / 7.0 + float2(t * 0.9, t * 0.5));
+    if (g.a > 0.0) c += magic * 0.07 * g.a * gnoise(p / 7.0 + float2(t * 0.9, t * 0.5));
 
     // Mist lies between the trees and drifts, thicker when the sun is down.
-    float mist = smoothstep(0.45, 0.80, fbm(p / 260.0 + float2(t * 0.012, -t * 0.008)) + 0.12 * gnoise(p / 60.0 + float2(-t * 0.03, t * 0.02)));
+    float mist = smoothstep(0.45, 0.80, cached(banks, inWorld(p, t, caches[0]), caches[0]).x
+                                        + 0.12 * cached(swirls, inWorld(p, t, caches[1]), caches[1]).x);
     c = mix(c, u.color[6].rgb, mist * (0.16 + 0.12 * u.night) * (0.25 + 0.75 * among));
 
     c = grade(c, u);

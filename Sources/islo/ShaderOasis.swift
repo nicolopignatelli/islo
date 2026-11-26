@@ -67,10 +67,25 @@ fragment float4 oasisGround(VertexOut in [[stage_in]],
     return float4(c, 1.0);
 }
 
+// The veil of sand the wind lifts, in its own long, slanted coordinates; the
+// wind moves the first of them by 0.10 a second (see Landscape.worldFields).
+kernel void oasisVeil(texture2d<float, access::write> cache [[texture(0)]],
+                      constant WorldCache &w [[buffer(0)]],
+                      constant CacheFill &fill [[buffer(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    float2 p = texelMiddle(i, w);
+    cache.write(float4(fbm(float2((p.x * 0.94 - p.y * 0.35) / 140.0, (p.y * 0.94 + p.x * 0.35) / 16.0))),
+                wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
 fragment float4 oasisScene(VertexOut in [[stage_in]],
                            constant Uniforms &u [[buffer(0)]],
+                           constant WorldCache *caches [[buffer(1)]],
                            texture2d<float> ground [[texture(0)]],
                            texture2d<float> data [[texture(1)]],
+                           texture2d<float, access::read> sand [[texture(3)]],
                            sampler smp [[sampler(0)]]) {
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
@@ -80,16 +95,18 @@ fragment float4 oasisScene(VertexOut in [[stage_in]],
 
     // The pool: the lightest ripple, a few glints, a ring where it just rose.
     float pool = smoothstep(0.0, 0.03, l);
-    c *= 1.0 + 0.04 * gnoise(p / 16.0 + float2(t * 0.15, t * 0.08)) * pool;
-    float2 star = floor(p / 1.5);
-    float chance = cellHash(star);
-    if (chance > 0.9985) {
-        c = mix(c, float3(1.0), pow(max(0.0, sin(t * (0.5 + hash(star + 3.0)) + chance * 4000.0)), 3.0) * pool);
+    if (pool > 0.0) {
+        c *= 1.0 + 0.04 * gnoise(p / 16.0 + float2(t * 0.15, t * 0.08)) * pool;
+        float2 star = floor(p / 1.5);
+        float chance = cellHash(star);
+        if (chance > 0.9985) {
+            c = mix(c, float3(1.0), pow(max(0.0, sin(t * (0.5 + hash(star + 3.0)) + chance * 4000.0)), 3.0) * pool);
+        }
+        c = mix(c, u.color[4].rgb * 1.5, splash(p, t, u) * 0.5 * pool);
     }
-    c = mix(c, u.color[4].rgb * 1.5, splash(p, t, u) * 0.5 * pool);
 
     // Wind lifts a veil of sand off the dunes.
-    float veil = smoothstep(0.66, 0.90, fbm(float2((p.x * 0.94 - p.y * 0.35) / 140.0 - t * 0.10, (p.y * 0.94 + p.x * 0.35) / 16.0)));
+    float veil = smoothstep(0.66, 0.90, cached(sand, inWorld(p, t, caches[0]), caches[0]).x);
     c = mix(c, u.color[0].rgb * 1.04, veil * 0.22 * (1.0 - smoothstep(-0.20, -0.08, l)));
     return float4(dither(grade(c, u), in.position.xy), 1.0);
 }

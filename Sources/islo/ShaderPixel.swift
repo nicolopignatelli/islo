@@ -108,13 +108,13 @@ fragment float4 pixelGround(VertexOut in [[stage_in]],
     return float4(c, what);
 }
 
-fragment float4 pixelScene(VertexOut in [[stage_in]],
+// Everything is worked out once for each big pixel, at its middle, in the
+// cell pass; `pixelScene` spreads each one over the screen's pixels.
+fragment float4 pixelCells(VertexOut in [[stage_in]],
                            constant Uniforms &u [[buffer(0)]],
                            texture2d<float> ground [[texture(0)]],
-                           texture2d<float> data [[texture(1)]],
                            sampler smp [[sampler(0)]]) {
-    // Everything is worked out once for each big pixel, at its middle.
-    float2 px = floor(in.position.xy / u.scale / PIXEL);
+    float2 px = floor(in.position.xy);   // this target is one pixel per big pixel
     float2 p = (px + 0.5) * PIXEL;
     float t = u.time;
     float4 g = ground.sample(smp, p / u.size);
@@ -136,5 +136,11 @@ fragment float4 pixelScene(VertexOut in [[stage_in]],
     // Windows are lit once it is dark.
     if (abs(g.a - 0.5) < 0.1) c = mix(c, u.color[0].rgb, smoothstep(0.3, 0.7, u.night));
     return float4(c, 1.0);
+}
+
+fragment float4 pixelScene(VertexOut in [[stage_in]],
+                           constant Uniforms &u [[buffer(0)]],
+                           texture2d<float, access::read> pixels [[texture(9)]]) {
+    return cellAt(pixels, floor(in.position.xy / u.scale / PIXEL));
 }
 """

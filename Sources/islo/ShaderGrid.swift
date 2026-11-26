@@ -79,10 +79,22 @@ fragment float4 gridGround(VertexOut in [[stage_in]],
     return float4(lines, wash, edge + echo * open + halo, mine);
 }
 
+// When each stretch of line breathes: it stays where it is.
+kernel void gridBreath(texture2d<float, access::write> cache [[texture(0)]],
+                       constant WorldCache &w [[buffer(0)]],
+                       constant CacheFill &fill [[buffer(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    cache.write(float4(fbm(texelMiddle(i, w) / 400.0 + 2.0)), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
 fragment float4 gridScene(VertexOut in [[stage_in]],
                           constant Uniforms &u [[buffer(0)]],
+                          constant WorldCache *caches [[buffer(1)]],
                           texture2d<float> ground [[texture(0)]],
                           texture2d<float> data [[texture(1)]],
+                          texture2d<float, access::read> breath [[texture(3)]],
                           sampler smp [[sampler(0)]]) {
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
@@ -92,7 +104,7 @@ fragment float4 gridScene(VertexOut in [[stage_in]],
     float3 hue = mix(u.color[1].rgb, u.color[2].rgb, u.night);
 
     // The lines breathe, slowly and not all together.
-    float lines = g.r * (0.82 + 0.18 * sin(t * 0.5 + 6.0 * fbm(p / 400.0 + 2.0)));
+    float lines = g.r * (0.82 + 0.18 * sin(t * 0.5 + 6.0 * stillAt(breath, p, caches[0]).x));
 
     // Packets of light run along some of the lines, each trailing a tail.
     float packets = 0.0;

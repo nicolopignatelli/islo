@@ -76,16 +76,20 @@ fragment float4 cityGround(VertexOut in [[stage_in]]) {
     return float4(0.0, 0.0, 0.0, 1.0);    // the city is typed afresh every frame
 }
 
-fragment float4 cityScene(VertexOut in [[stage_in]],
-                          constant Uniforms &u [[buffer(0)]],
-                          texture2d<float> ground [[texture(0)]],
-                          texture2d<float> data [[texture(1)]],
-                          texture2d<float> font [[texture(2)]],
-                          sampler smp [[sampler(0)]]) {
-    float2 p = in.position.xy / u.scale;
+// What one cell of the city shows: worked out once per cell and frame, in
+// the cell pass, then drawn in type by `cityScene`.
+struct CityCell {
+    float4 ink [[color(0)]];     // rgb: the colour of its character; a: which character
+    float4 back [[color(1)]];    // rgb: the colour behind it; a: its shade
+    float4 ground [[color(2)]];  // x: the land under its middle
+};
+
+fragment CityCell cityCells(VertexOut in [[stage_in]],
+                            constant Uniforms &u [[buffer(0)]],
+                            texture2d<float> data [[texture(1)]],
+                            sampler smp [[sampler(0)]]) {
     float t = u.time;
-    float2 cell = floor(p / CELL);
-    float2 f = fract(p / CELL);
+    float2 cell = floor(in.position.xy);   // this target is one pixel per cell
     float2 middle = (cell + 0.5) * CELL;
     float l = data.sample(smp, middle / u.size).x;
 
@@ -204,9 +208,34 @@ fragment float4 cityScene(VertexOut in [[stage_in]],
         }
     }
 
+    CityCell out;
+    out.ink = float4(ink, glyph);
+    out.back = float4(back, shade);
+    out.ground = float4(l, 0.0, 0.0, 0.0);
+    return out;
+}
+
+fragment float4 cityScene(VertexOut in [[stage_in]],
+                          constant Uniforms &u [[buffer(0)]],
+                          texture2d<float> font [[texture(2)]],
+                          texture2d<float, access::read> inks [[texture(9)]],
+                          texture2d<float, access::read> backs [[texture(10)]],
+                          texture2d<float, access::read> grounds [[texture(11)]],
+                          sampler smp [[sampler(0)]]) {
+    float2 p = in.position.xy / u.scale;
+    float t = u.time;
+    float2 cell = floor(p / CELL);
+    float2 f = fract(p / CELL);
+    float4 inked = cellAt(inks, cell), backed = cellAt(backs, cell);
+    float l = cellAt(grounds, cell).x;
+    float glyph = inked.a;
+    float lit = smoothstep(0.50, 0.80, u.night);
+    float3 type = mix(u.color[2].rgb, u.color[3].rgb, lit);
+    float3 lamp = u.color[4].rgb;
+
     float2 at = float2((glyph + clamp(f.x, 0.04, 0.96)) / 24.0, f.y);
     float mark = font.sample(smp, at).r;
-    float3 c = mix(back, ink, mark) * shade;
+    float3 c = mix(backed.rgb, inked.rgb, mark) * backed.a;
 
     // Street lamps stand at the corners of every block and light a pool at night.
     float2 corner = floor(p / (BLOCK * CELL) + 0.5) * BLOCK * CELL + float2(8.0, 8.0);

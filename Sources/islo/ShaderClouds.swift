@@ -110,11 +110,12 @@ kernel void cloudsField(texture2d<float, access::write> cache [[texture(0)]],
 
 fragment float4 cloudsScene(VertexOut in [[stage_in]],
                             constant Uniforms &u [[buffer(0)]],
-                            constant WorldCache &w [[buffer(1)]],
+                            constant WorldCache *caches [[buffer(1)]],
                             texture2d<float> ground [[texture(0)]],
                             texture2d<float> data [[texture(1)]],
                             texture2d<float, access::read> field [[texture(3)]],
                             sampler smp [[sampler(0)]]) {
+    constant WorldCache &w = caches[0];
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
     float t = u.time;

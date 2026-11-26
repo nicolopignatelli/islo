@@ -8,9 +8,11 @@
 /// 4. sprites – the creatures and craft that live there.
 ///
 /// Steps 1 and 2 run only while the terrain is changing; 3 and 4 every frame.
-/// Each landscape supplies its own ground and scene in its own file. What
-/// slides across the screen is computed into a world cache (see "world caches"
-/// below) as it comes into view, and step 3 reads it from there.
+/// Each landscape supplies its own ground and scene in its own file. Noise
+/// that slides across the screen, or stays where it is, is computed into world
+/// caches (see "world caches" below) as it comes into view, and a landscape
+/// drawn on a grid of its own works its cells out first (see "cell passes");
+/// step 3 reads both.
 let shaderCommon = """
 #include <metal_stdlib>
 using namespace metal;
@@ -222,6 +224,24 @@ static float4 cached(texture2d<float, access::read> cache, float2 point, constan
     float4 c = cache.read(uint2(i0.x, i1.y));
     float4 d = cache.read(i1);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// A field that stays where it is, kept at one texel per pixel, at the pixel
+// whose middle is p: exactly what its kernel computed there.
+static float4 stillAt(texture2d<float, access::read> cache, float2 p, constant WorldCache &w) {
+    float2 size = float2(cache.get_width(), cache.get_height());
+    float2 at = floor(p * w.density);
+    at -= size * floor(at / size);
+    return cache.read(uint2(at));
+}
+
+// ---------------------------------------------------------------- cell passes
+
+// A landscape drawn on a grid of its own works each cell out once, in a pass
+// that draws one fragment per cell into textures 9 and 10; its scene reads the
+// cell under each pixel with `cellAt`.
+static float4 cellAt(texture2d<float, access::read> cells, float2 cell) {
+    return cells.read(uint2(cell));
 }
 
 // ---------------------------------------------------------------- 4. sprites

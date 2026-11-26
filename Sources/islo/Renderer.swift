@@ -12,7 +12,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let groundPipelines: [MTLRenderPipelineState]
     private let scenePipelines: [MTLRenderPipelineState]
     private let spritePipeline: MTLRenderPipelineState
-    private let fieldPipelines: [Landscape: MTLComputePipelineState]
+    private let fieldPipelines: [String: MTLComputePipelineState]
+    private let cellPipelines: [Landscape: MTLRenderPipelineState]
     private let sampler: MTLSamplerState
     private let uniforms: MTLBuffer
     private let sprites: MTLBuffer
@@ -26,8 +27,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var ground: MTLTexture?   // the dry sand
     private var pointSize: CGSize = .zero
     private var pixelSize: CGSize = .zero
-    /// What slides across the screen, kept between frames, for a landscape that has it.
-    private var worldCache: WorldCache?
+    /// The current landscape's world fields, kept between frames.
+    private var worldCaches: [WorldCache] = []
+    /// What the current landscape's cell pass writes, if it has one.
+    private var cellTargets: CellTargets?
     /// The time the uniforms were last written for, in seconds.
     private var frameTime: CFTimeInterval = 0
 
@@ -79,6 +82,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         self.scenePipelines = resources.scenePipelines
         self.spritePipeline = resources.spritePipeline
         self.fieldPipelines = resources.fieldPipelines
+        self.cellPipelines = resources.cellPipelines
         super.init()
         actors.landscape = theme.spec.landscape
     }
@@ -354,33 +358,67 @@ final class Renderer: NSObject, MTKViewDelegate {
         fullScreen(commands, groundPipelines[Int(theme.spec.landscape.rawValue)], into: ground, [data, tiles])
     }
 
-    /// The cache of what slides across the screen, for this landscape and
-    /// screen; nil for a landscape where nothing does.
-    private func currentWorldCache() -> WorldCache? {
-        let landscape = theme.spec.landscape
-        guard let field = landscape.worldField, let pipeline = fieldPipelines[landscape] else { return nil }
-        if let cache = worldCache, cache.field.kernel == field.kernel, cache.points == pointSize { return cache }
-        worldCache = WorldCache(device: device, field: field, pipeline: pipeline, points: pointSize)
-        return worldCache
+    /// The current landscape's world caches, made again when the landscape or
+    /// the screen changes.
+    private func currentWorldCaches() -> [WorldCache] {
+        let fields = theme.spec.landscape.worldFields
+        let scale = pixelSize.width / max(pointSize.width, 1)
+        let current = worldCaches.map(\.field.kernel) == fields.map(\.kernel)
+            && worldCaches.allSatisfy { $0.points == pointSize && $0.scale == scale }
+        if !current {
+            worldCaches = fields.compactMap { field in
+                fieldPipelines[field.kernel].flatMap {
+                    WorldCache(device: device, field: field, pipeline: $0, points: pointSize, scale: scale)
+                }
+            }
+        }
+        return worldCaches
     }
 
-    /// Steps 3 and 4: the scene, then the actors.
-    private func encodeScene(_ commands: MTLCommandBuffer, into pass: MTLRenderPassDescriptor, withActors: Bool = true) {
+    /// The textures the current landscape's cell pass writes, if it has one.
+    private func currentCellTargets() -> CellTargets? {
+        guard let pass = theme.spec.landscape.cellPass else {
+            cellTargets = nil
+            return nil
+        }
+        if let targets = cellTargets, targets.pass.function == pass.function, targets.points == pointSize { return targets }
+        cellTargets = CellTargets(device: device, pass: pass, points: pointSize)
+        return cellTargets
+    }
+
+    /// What the scene and the cell pass read besides the uniforms: the ground,
+    /// the data, the type, the world caches and what the cell pass wrote.
+    private func bindInputs(_ encoder: MTLRenderCommandEncoder, caches: [WorldCache], cells: CellTargets?) {
         guard let data, let ground else { return }
-        let cache = currentWorldCache()
-        cache?.update(commands, time: frameTime)
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-        encoder.setRenderPipelineState(scenePipelines[Int(theme.spec.landscape.rawValue)])
         encoder.setFragmentBuffer(uniforms, offset: 0, index: 0)
         encoder.setFragmentSamplerState(sampler, index: 0)
         encoder.setFragmentTexture(ground, index: 0)
         encoder.setFragmentTexture(data, index: 1)
         encoder.setFragmentTexture(glyphs, index: 2)
-        if let cache {
-            var settings = cache.settings
-            encoder.setFragmentBytes(&settings, length: MemoryLayout.size(ofValue: settings), index: 1)
-            encoder.setFragmentTexture(cache.texture, index: 3)
+        if !caches.isEmpty {
+            var settings = caches.map(\.settings)
+            encoder.setFragmentBytes(&settings, length: MemoryLayout<WorldCache.Settings>.stride * settings.count, index: 1)
+            for (i, cache) in caches.enumerated() { encoder.setFragmentTexture(cache.texture, index: 3 + i) }
         }
+        for (i, texture) in (cells?.textures ?? []).enumerated() { encoder.setFragmentTexture(texture, index: 9 + i) }
+    }
+
+    /// Steps 3 and 4: the scene, then the actors.
+    private func encodeScene(_ commands: MTLCommandBuffer, into pass: MTLRenderPassDescriptor, withActors: Bool = true) {
+        guard data != nil, ground != nil else { return }
+        let caches = currentWorldCaches()
+        for cache in caches { cache.update(commands, time: frameTime) }
+        let cells = currentCellTargets()
+        if let cells, let pipeline = cellPipelines[theme.spec.landscape],
+           let encoder = commands.makeRenderCommandEncoder(descriptor: cells.descriptor) {
+            encoder.setRenderPipelineState(pipeline)
+            bindInputs(encoder, caches: caches, cells: nil)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+        }
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.setRenderPipelineState(scenePipelines[Int(theme.spec.landscape.rawValue)])
+        bindInputs(encoder, caches: caches, cells: cells)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         let instances = !withActors ? [] : Array(actors.instances(light: theme.spec.actorTint, day: day, palette: theme.spec.colors).prefix(Self.maxSprites))
@@ -405,8 +443,9 @@ final class RenderResources {
     let groundPipelines: [MTLRenderPipelineState]
     let scenePipelines: [MTLRenderPipelineState]
     let spritePipeline: MTLRenderPipelineState
-    // The kernels of the landscapes that keep a world cache.
-    let fieldPipelines: [Landscape: MTLComputePipelineState]
+    // The kernels of the world fields, by name, and the cell passes.
+    let fieldPipelines: [String: MTLComputePipelineState]
+    let cellPipelines: [Landscape: MTLRenderPipelineState]
     let sampler: MTLSamplerState
     let atlas: MTLTexture
     let glyphs: MTLTexture
@@ -457,16 +496,26 @@ final class RenderResources {
             groundPipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.groundFunction, .bgra8Unorm) }
             scenePipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.sceneFunction, .bgra8Unorm) }
             spritePipeline = try pipeline("spriteVertex", "spriteFragment", .bgra8Unorm, blend: true)
-            var kernels: [Landscape: MTLComputePipelineState] = [:]
+            var kernels: [String: MTLComputePipelineState] = [:]
+            var cells: [Landscape: MTLRenderPipelineState] = [:]
             for landscape in Landscape.allCases {
-                guard let field = landscape.worldField else { continue }
-                guard let function = library.makeFunction(name: field.kernel) else {
-                    FileHandle.standardError.write("islo: no kernel \(field.kernel)\n".data(using: .utf8)!)
-                    return nil
+                for field in landscape.worldFields where kernels[field.kernel] == nil {
+                    guard let function = library.makeFunction(name: field.kernel) else {
+                        FileHandle.standardError.write("islo: no kernel \(field.kernel)\n".data(using: .utf8)!)
+                        return nil
+                    }
+                    kernels[field.kernel] = try device.makeComputePipelineState(function: function)
                 }
-                kernels[landscape] = try device.makeComputePipelineState(function: function)
+                if let pass = landscape.cellPass {
+                    let descriptor = MTLRenderPipelineDescriptor()
+                    descriptor.vertexFunction = library.makeFunction(name: "fullScreenVertex")
+                    descriptor.fragmentFunction = library.makeFunction(name: pass.function)
+                    for i in 0..<pass.targets { descriptor.colorAttachments[i].pixelFormat = .rgba32Float }
+                    cells[landscape] = try device.makeRenderPipelineState(descriptor: descriptor)
+                }
             }
             fieldPipelines = kernels
+            cellPipelines = cells
         } catch {
             FileHandle.standardError.write("islo: shader error: \(error)\n".data(using: .utf8)!)
             return nil
