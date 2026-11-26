@@ -94,10 +94,26 @@ fragment float4 cloudsGround(VertexOut in [[stage_in]],
     return float4(c, 1.0);
 }
 
+// The clouds as they lie in the world: x, how much cloud mass is here; y, how
+// the puffs of two sizes raise it, which scallops each cloud's outline.
+kernel void cloudsField(texture2d<float, access::write> cache [[texture(0)]],
+                        constant WorldCache &w [[buffer(0)]],
+                        constant CacheFill &fill [[buffer(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (any(int2(gid) >= fill.extent)) return;
+    int2 i = fill.origin + int2(gid);
+    float2 cp = texelMiddle(i, w);
+    float2 from;
+    float raised = 0.075 * (0.75 - puffs(cp, 64.0, from)) + 0.030 * (0.75 - puffs(cp + 11.0, 27.0, from));
+    cache.write(float4(mass(cp), raised, 0.0, 0.0), wrapped(i, int2(cache.get_width(), cache.get_height())));
+}
+
 fragment float4 cloudsScene(VertexOut in [[stage_in]],
                             constant Uniforms &u [[buffer(0)]],
+                            constant WorldCache &w [[buffer(1)]],
                             texture2d<float> ground [[texture(0)]],
                             texture2d<float> data [[texture(1)]],
+                            texture2d<float, access::read> field [[texture(3)]],
                             sampler smp [[sampler(0)]]) {
     float2 p = in.position.xy / u.scale;
     float2 uv = p / u.size;
@@ -107,24 +123,27 @@ fragment float4 cloudsScene(VertexOut in [[stage_in]],
 
     // A glint or two on the lake, and a ring where it just changed.
     float onLake = smoothstep(0.0, 0.03, l);
-    c *= 1.0 + 0.03 * gnoise(p / 18.0 + float2(t * 0.12, t * 0.07)) * onLake;
-    c = mix(c, float3(1.0), splash(p, t, u) * 0.35 * onLake);
+    if (onLake > 0.0) {
+        c *= 1.0 + 0.03 * gnoise(p / 18.0 + float2(t * 0.12, t * 0.07)) * onLake;
+        c = mix(c, float3(1.0), splash(p, t, u) * 0.35 * onLake);
+    }
 
     // Clouds drift on the wind and thin away before they reach an icon.
-    float2 cp = p - float2(7.0, 2.5) * t;
+    float2 cp = inWorld(p, t, w);
     float keep = 0.5 * smoothstep(-0.24, -0.05, l);
     float level = 0.60;
     float2 drop = thrown(77.0, u);
-    float shadow = mass(cp - drop) + 0.03 - 0.5 * smoothstep(-0.24, -0.05, data.sample(smp, uv - drop / u.size).x);
+    float shadow = cached(field, cp - drop, w).x + 0.03 - 0.5 * smoothstep(-0.24, -0.05, data.sample(smp, uv - drop / u.size).x);
     c = mix(c, c * float3(0.60, 0.66, 0.80), smoothstep(level - 0.02, level + 0.03, shadow) * 0.55 * u.light.w * (1.0 - onLake));
 
     // Each cloud is a heap of puffs of two sizes, which scallop its outline.
     // The same heap, looked up a little further from the light, gives the shading:
     // a rim of shade along the side away from the light, and brighter tops.
-    float2 from;
-    float here = mass(cp) - keep + 0.075 * (0.75 - puffs(cp, 64.0, from)) + 0.030 * (0.75 - puffs(cp + 11.0, 27.0, from));
+    float4 heap = cached(field, cp, w);
+    float here = heap.x - keep + heap.y;
     float2 lp = cp + u.light.xy * 11.8;
-    float toward = mass(lp) - keep + 0.075 * (0.75 - puffs(lp, 64.0, from)) + 0.030 * (0.75 - puffs(lp + 11.0, 27.0, from));
+    float4 lit = cached(field, lp, w);
+    float toward = lit.x - keep + lit.y;
     float body = smoothstep(level - 0.003, level + 0.003, here);
     float3 soft = mix(u.color[5].rgb, u.color[6].rgb, 0.22);
     float3 cloud = mix(u.color[6].rgb, soft, smoothstep(level + 0.022, level + 0.028, toward));

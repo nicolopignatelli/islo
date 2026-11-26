@@ -8,7 +8,9 @@
 /// 4. sprites – the creatures and craft that live there.
 ///
 /// Steps 1 and 2 run only while the terrain is changing; 3 and 4 every frame.
-/// Each landscape supplies its own ground and scene in its own file.
+/// Each landscape supplies its own ground and scene in its own file. What
+/// slides across the screen is computed into a world cache (see "world caches"
+/// below) as it comes into view, and step 3 reads it from there.
 let shaderCommon = """
 #include <metal_stdlib>
 using namespace metal;
@@ -169,6 +171,57 @@ static float splash(float2 p, float t, constant Uniforms &u) {
 
 static float3 dither(float3 c, float2 pixel) {
     return c + (hash(pixel + 0.5) - 0.5) / 128.0;
+}
+
+// ---------------------------------------------------------------- world caches
+
+// A landscape whose picture slides across the screen keeps what slides in a
+// cache fixed to the world: point w of the world is seen at w + drift * time
+// on screen. The cache covers the screen and a margin around it, wraps around
+// in both directions, and only the texels newly come into view are filled.
+struct WorldCache {
+    float2 drift;     // points per second
+    float  density;   // texels per point
+    float  unused;
+};
+
+// The part of the world one fill writes, in texels of the world.
+struct CacheFill {
+    int2 origin;
+    int2 extent;
+};
+
+// Where in the world a point of the screen is now.
+static float2 inWorld(float2 p, float t, constant WorldCache &w) {
+    return p - w.drift * t;
+}
+
+// The texel of the cache that holds texel i of the world.
+static uint2 wrapped(int2 i, int2 size) {
+    return uint2(((i % size) + size) % size);
+}
+
+// The middle of texel i of the world, in points.
+static float2 texelMiddle(int2 i, constant WorldCache &w) {
+    return (float2(i) + 0.5) / w.density;
+}
+
+// The cached field at a point of the world, between its four nearest texels.
+// Interpolated here rather than by the sampler, whose weights are coarse.
+static float4 cached(texture2d<float, access::read> cache, float2 point, constant WorldCache &w) {
+    float2 size = float2(cache.get_width(), cache.get_height());
+    float2 at = point * w.density - 0.5;
+    // Wrapped once, in floating point: the integer remainder is slow on a GPU.
+    at -= size * floor(at / size);
+    float2 base = floor(at);
+    float2 f = at - base;
+    uint2 i0 = min(uint2(base), uint2(size) - 1);
+    uint2 i1 = select(i0 + 1, uint2(0), i0 + 1 >= uint2(size));
+    float4 a = cache.read(i0);
+    float4 b = cache.read(uint2(i1.x, i0.y));
+    float4 c = cache.read(uint2(i0.x, i1.y));
+    float4 d = cache.read(i1);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 // ---------------------------------------------------------------- 4. sprites

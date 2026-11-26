@@ -80,6 +80,47 @@ enum Harness {
         return context.makeImage()
     }
 
+    /// The runs of frames `frames` draws: each one's last frame is written. Single
+    /// moments far apart, then runs where every frame follows on from the one
+    /// before, at 24 a second and in longer strides.
+    static let runs: [(name: String, times: [CFTimeInterval])] = [
+        ("t12", [12]),
+        ("t47", [47.25]),
+        ("t333", [333.5]),
+        ("t5000", [5000.125]),
+        ("t86400", [86400.5]),
+        ("run24", (0..<48).map { 600 + Double($0) / 24 }),
+        ("stride", (0..<60).map { 900 + Double($0) * 0.75 }),
+    ]
+
+    /// The layouts `frames` draws: no icons, a block of them and icons spread out.
+    static let frameLayouts = ["empty", "typical", "scattered"]
+
+    /// Writes `<theme>-<layout>-<run>.png` for every layout and run: the scene
+    /// alone, without actors or mock icons, at full resolution, so that two
+    /// builds of the renderer can be compared pixel by pixel.
+    static func frames(directory: URL, theme: Theme, renderer: Renderer, model: IslandModel) -> Bool {
+        renderer.theme = theme
+        for layout in layouts where frameLayouts.contains(layout.name) {
+            for run in runs {
+                model.reset(layout.icons)
+                guard let image = renderer.renderFrames(pointSize: screen, scale: 2, times: run.times),
+                      write(image, to: directory.appendingPathComponent("\(theme.slug)-\(layout.name)-\(run.name).png"))
+                else { return false }
+            }
+        }
+        return true
+    }
+
+    /// Prints the GPU time of one frame of the theme over the typical layout.
+    static func benchmark(theme: Theme, renderer: Renderer, model: IslandModel) -> Bool {
+        renderer.theme = theme
+        model.reset(layouts.first { $0.name == "typical" }!.icons)
+        guard let milliseconds = renderer.benchmark(pointSize: screen, scale: 2, frames: 96) else { return false }
+        print(String(format: "%@\t%.2f ms", theme.slug, milliseconds))
+        return true
+    }
+
     static func write(_ image: CGImage, to url: URL) -> Bool {
         guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return false }
         return (try? png.write(to: url)) != nil

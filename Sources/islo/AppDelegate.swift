@@ -50,6 +50,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let ok = themes.allSatisfy { Harness.run(directory: directory, theme: $0, renderer: renderer, model: model) }
             exit(ok ? 0 : 1)
         }
+        if let i = arguments.firstIndex(of: "--frames"), i + 1 < arguments.count {
+            let model = IslandModel()
+            guard let renderer = Renderer(device: device, model: model, theme: startTheme) else { exit(1) }
+            let directory = URL(fileURLWithPath: arguments[i + 1], isDirectory: true)
+            let themes = arguments.contains("--theme") ? [startTheme] : Theme.allCases
+            let ok = themes.allSatisfy { Harness.frames(directory: directory, theme: $0, renderer: renderer, model: model) }
+            exit(ok ? 0 : 1)
+        }
+        if arguments.contains("--benchmark") {
+            let model = IslandModel()
+            guard let renderer = Renderer(device: device, model: model, theme: startTheme) else { exit(1) }
+            let themes = arguments.contains("--theme") ? [startTheme] : Theme.allCases
+            let ok = themes.allSatisfy { Harness.benchmark(theme: $0, renderer: renderer, model: model) }
+            exit(ok ? 0 : 1)
+        }
 
         guard let resources = RenderResources(device: device) else {
             FileHandle.standardError.write("islo: could not set up the renderer\n".data(using: .utf8)!)

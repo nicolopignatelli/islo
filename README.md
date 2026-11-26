@@ -63,6 +63,8 @@ Command-line options, mostly useful when working on themes:
 | `--theme <name>` | Start on a theme: `island`, `clouds`, `lake`, `oasis`, `reef`, `grid`, `forest`, `city`, `pixel` |
 | `--hour <0–24>` | Fix the time of day instead of following the clock |
 | `--contact-sheet <dir>` | Render every theme over a set of mock icon layouts and exit |
+| `--frames <dir>` | Render every theme's scene alone, without actors or mock icons, at a set of moments, and exit; compare two builds with `tools/compare_frames.py <before> <after>` |
+| `--benchmark` | Print the GPU time of one frame of every theme and exit |
 
 ## Known limitations
 
@@ -79,6 +81,13 @@ Command-line options, mostly useful when working on themes:
   pass that animates over it, and sprites for the things that move. All shaders
   are in the `Shader*.swift` files and compiled at launch, so the app is a
   single binary with no resource files.
+- A scene pass runs for every pixel 24 times a second, so it does only what
+  must be done per pixel and per frame. What slides across the screen with the
+  wind is computed once into a `WorldCache`, fixed to the world and wrapping
+  around, which fills only the strip newly come into view each frame; the scene
+  reads it back between texels. A change to a shader is checked against the
+  build before it with `--frames` and `tools/compare_frames.py`, and its cost
+  with `--benchmark`.
 - `Daylight` works out the sun and moon from the system clock.
 
 ### Pixel Quest art

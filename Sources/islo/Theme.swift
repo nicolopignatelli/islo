@@ -22,6 +22,17 @@ enum Landscape: Int32, CaseIterable {
     var selfLit: Bool { self == .grid || self == .city }
 
     var sceneFunction: String { ["shoreScene", "cloudsScene", "lakeScene", "oasisScene", "reefScene", "gridScene", "forestScene", "cityScene", "pixelScene"][Int(rawValue)] }
+
+    /// What of it slides across the screen with the wind, if anything.
+    var worldField: WorldField? {
+        switch self {
+        // The clouds' shadows are looked up as far as they fall (77 points,
+        // 2.2 times that with the sun low), and their shading 11.8 points
+        // toward the light.
+        case .clouds: return WorldField(kernel: "cloudsField", drift: [7, 2.5], reach: 172, density: 2)
+        default: return nil
+        }
+    }
 }
 
 /// A theme is a landscape plus data: the eight palette slots that landscape's

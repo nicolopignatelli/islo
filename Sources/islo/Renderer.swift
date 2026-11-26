@@ -12,6 +12,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let groundPipelines: [MTLRenderPipelineState]
     private let scenePipelines: [MTLRenderPipelineState]
     private let spritePipeline: MTLRenderPipelineState
+    private let fieldPipelines: [Landscape: MTLComputePipelineState]
     private let sampler: MTLSamplerState
     private let uniforms: MTLBuffer
     private let sprites: MTLBuffer
@@ -25,6 +26,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var ground: MTLTexture?   // the dry sand
     private var pointSize: CGSize = .zero
     private var pixelSize: CGSize = .zero
+    /// What slides across the screen, kept between frames, for a landscape that has it.
+    private var worldCache: WorldCache?
+    /// The time the uniforms were last written for, in seconds.
+    private var frameTime: CFTimeInterval = 0
 
     private var terrainChanged = true
     /// The light of this moment, and the light the ground was last drawn in.
@@ -73,6 +78,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         self.groundPipelines = resources.groundPipelines
         self.scenePipelines = resources.scenePipelines
         self.spritePipeline = resources.spritePipeline
+        self.fieldPipelines = resources.fieldPipelines
         super.init()
         actors.landscape = theme.spec.landscape
     }
@@ -141,14 +147,76 @@ final class Renderer: NSObject, MTKViewDelegate {
         actors.populate(size: [Float(pointSize.width), Float(pointSize.height)])
 
         guard let second = queue.makeCommandBuffer() else { return nil }
+        encodeScene(second, into: Self.pass(into: texture))
+        second.commit()
+        second.waitUntilCompleted()
+        return Self.image(of: texture)
+    }
+
+    /// Review harness: the settled scene without its actors, drawn as a run of
+    /// frames at these times, the way frames follow each other on screen.
+    /// Returns the last frame.
+    func renderFrames(pointSize: CGSize, scale: CGFloat, times: [CFTimeInterval]) -> CGImage? {
+        guard let texture = prepareOffscreen(pointSize: pointSize, scale: scale) else { return nil }
+        for time in times {
+            guard let commands = queue.makeCommandBuffer() else { return nil }
+            writeUniforms(time: time)
+            encodeScene(commands, into: Self.pass(into: texture), withActors: false)
+            commands.commit()
+            commands.waitUntilCompleted()
+        }
+        return Self.image(of: texture)
+    }
+
+    /// Review harness: the GPU time of one frame of the settled scene with its
+    /// actors, in milliseconds, averaged over `frames` frames at 24 a second.
+    func benchmark(pointSize: CGSize, scale: CGFloat, frames: Int) -> Double? {
+        guard let texture = prepareOffscreen(pointSize: pointSize, scale: scale) else { return nil }
+        copyTerrain()
+        actors.reset()
+        actors.populate(size: [Float(pointSize.width), Float(pointSize.height)])
+        let dt = 1.0 / 24
+        var total = 0.0
+        // The first frames fill whatever the renderer keeps between frames; they are not counted.
+        let warmUp = 4
+        for frame in 0..<(warmUp + frames) {
+            guard let commands = queue.makeCommandBuffer() else { return nil }
+            actors.update(dt: Float(dt), size: [Float(pointSize.width), Float(pointSize.height)])
+            writeUniforms(time: 600 + Double(frame) * dt)
+            encodeScene(commands, into: Self.pass(into: texture))
+            commands.commit()
+            commands.waitUntilCompleted()
+            if frame >= warmUp { total += commands.gpuEndTime - commands.gpuStartTime }
+        }
+        return total / Double(frames) * 1000
+    }
+
+    /// Settles the land, draws the terrain and returns a texture to draw frames into.
+    private func prepareOffscreen(pointSize: CGSize, scale: CGFloat) -> MTLTexture? {
+        model.settle()
+        _ = model.takeSplashes()
+        rings.removeAll()
+        let width = Int(pointSize.width * scale), height = Int(pointSize.height * scale)
+        prepareTargets(points: pointSize, pixels: CGSize(width: width, height: height))
+        guard let texture = makeTexture(.bgra8Unorm, width, height),
+              let commands = queue.makeCommandBuffer() else { return nil }
+        writeUniforms(time: 0)
+        encodeTerrain(commands)
+        commands.commit()
+        commands.waitUntilCompleted()
+        return texture
+    }
+
+    private static func pass(into texture: MTLTexture) -> MTLRenderPassDescriptor {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        encodeScene(second, into: pass)
-        second.commit()
-        second.waitUntilCompleted()
+        return pass
+    }
 
+    private static func image(of texture: MTLTexture) -> CGImage? {
+        let width = texture.width, height = texture.height
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         texture.getBytes(&bytes, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
         let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
@@ -230,6 +298,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func writeUniforms(time: CFTimeInterval) {
+        frameTime = time
         let spec = theme.spec
         let blobs = model.blobs
         day = Daylight.now
@@ -285,18 +354,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         fullScreen(commands, groundPipelines[Int(theme.spec.landscape.rawValue)], into: ground, [data, tiles])
     }
 
+    /// The cache of what slides across the screen, for this landscape and
+    /// screen; nil for a landscape where nothing does.
+    private func currentWorldCache() -> WorldCache? {
+        let landscape = theme.spec.landscape
+        guard let field = landscape.worldField, let pipeline = fieldPipelines[landscape] else { return nil }
+        if let cache = worldCache, cache.field.kernel == field.kernel, cache.points == pointSize { return cache }
+        worldCache = WorldCache(device: device, field: field, pipeline: pipeline, points: pointSize)
+        return worldCache
+    }
+
     /// Steps 3 and 4: the scene, then the actors.
-    private func encodeScene(_ commands: MTLCommandBuffer, into pass: MTLRenderPassDescriptor) {
-        guard let data, let ground, let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+    private func encodeScene(_ commands: MTLCommandBuffer, into pass: MTLRenderPassDescriptor, withActors: Bool = true) {
+        guard let data, let ground else { return }
+        let cache = currentWorldCache()
+        cache?.update(commands, time: frameTime)
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.setRenderPipelineState(scenePipelines[Int(theme.spec.landscape.rawValue)])
         encoder.setFragmentBuffer(uniforms, offset: 0, index: 0)
         encoder.setFragmentSamplerState(sampler, index: 0)
         encoder.setFragmentTexture(ground, index: 0)
         encoder.setFragmentTexture(data, index: 1)
         encoder.setFragmentTexture(glyphs, index: 2)
+        if let cache {
+            var settings = cache.settings
+            encoder.setFragmentBytes(&settings, length: MemoryLayout.size(ofValue: settings), index: 1)
+            encoder.setFragmentTexture(cache.texture, index: 3)
+        }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
-        let instances = Array(actors.instances(light: theme.spec.actorTint, day: day, palette: theme.spec.colors).prefix(Self.maxSprites))
+        let instances = !withActors ? [] : Array(actors.instances(light: theme.spec.actorTint, day: day, palette: theme.spec.colors).prefix(Self.maxSprites))
         if !instances.isEmpty {
             instances.withUnsafeBytes { sprites.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             encoder.setRenderPipelineState(spritePipeline)
@@ -318,6 +405,8 @@ final class RenderResources {
     let groundPipelines: [MTLRenderPipelineState]
     let scenePipelines: [MTLRenderPipelineState]
     let spritePipeline: MTLRenderPipelineState
+    // The kernels of the landscapes that keep a world cache.
+    let fieldPipelines: [Landscape: MTLComputePipelineState]
     let sampler: MTLSamplerState
     let atlas: MTLTexture
     let glyphs: MTLTexture
@@ -368,6 +457,16 @@ final class RenderResources {
             groundPipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.groundFunction, .bgra8Unorm) }
             scenePipelines = try Landscape.allCases.map { try pipeline("fullScreenVertex", $0.sceneFunction, .bgra8Unorm) }
             spritePipeline = try pipeline("spriteVertex", "spriteFragment", .bgra8Unorm, blend: true)
+            var kernels: [Landscape: MTLComputePipelineState] = [:]
+            for landscape in Landscape.allCases {
+                guard let field = landscape.worldField else { continue }
+                guard let function = library.makeFunction(name: field.kernel) else {
+                    FileHandle.standardError.write("islo: no kernel \(field.kernel)\n".data(using: .utf8)!)
+                    return nil
+                }
+                kernels[landscape] = try device.makeComputePipelineState(function: function)
+            }
+            fieldPipelines = kernels
         } catch {
             FileHandle.standardError.write("islo: shader error: \(error)\n".data(using: .utf8)!)
             return nil
